@@ -1,0 +1,56 @@
+# The azure-oidc ACR service connection is provisioned by infra/cicd.
+# The only manual secret is the GITOPS_PAT pipeline variable, with permission
+# to push to the GitOps repository.
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - chat-svc/*
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  imageRegistry: acrgateflowdev7793.azurecr.io
+  imageRepository: chat-svc
+  imageTag: 0.1.$(Build.BuildId)
+
+steps:
+  - task: AzureCLI@2
+    displayName: Log in to ACR
+    inputs:
+      azureSubscription: azure-oidc
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: az acr login --name acrgateflowdev7793
+
+  - script: docker run --privileged --rm tonistiigi/binfmt --install arm64
+    displayName: Set up QEMU for linux/arm64
+
+  - script: |
+      set -euo pipefail
+      docker buildx create --name gateflow-builder --use
+      docker buildx build \
+        --platform linux/arm64 \
+        --tag $(imageRegistry)/$(imageRepository):$(imageTag) \
+        --label org.opencontainers.image.revision=$(Build.SourceVersion) \
+        --push .
+    displayName: Build and push linux/arm64 image
+    workingDirectory: chat-svc
+
+  - script: |
+      set -euo pipefail
+      set +x
+      git config --global user.email "azure-pipelines@gateflow.invalid"
+      git config --global user.name "GateFlow Azure Pipelines"
+      git clone "https://x-access-token:${GITOPS_PAT}@github.com/Achootrain/gateflow-gitops.git"
+      cd gateflow-gitops
+      yq -i '.spec.template.spec.containers[0].image = "acrgateflowdev7793.azurecr.io/chat-svc:$(imageTag)"' tenants/team-chat/workloads/chat-svc/deployment.yaml
+      git add tenants/team-chat/workloads/chat-svc/deployment.yaml
+      git diff --cached --quiet || git commit -m "chore(chat-svc): deploy $(Build.BuildId)"
+      git push origin HEAD:main
+    displayName: Update GitOps image tag
+    env:
+      GITOPS_PAT: $(GITOPS_PAT)
